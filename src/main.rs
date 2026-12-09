@@ -1,14 +1,19 @@
 mod app;
 mod btop;
 mod config;
+mod emoji;
 mod input;
 mod links;
 mod render;
 mod secrets;
+mod sftp;
+mod sftp_view;
 mod ssh;
+mod tabs;
 mod terminal;
 mod theme;
 mod update;
+mod utils;
 
 fn main() -> eframe::Result {
     if std::env::args().any(|arg| arg == "--version") {

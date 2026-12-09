@@ -1,6 +1,7 @@
 //! One terminal: a PTY, its emulator state, and its mouse/scroll handling.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -41,20 +42,53 @@ impl EventListener for Listener {
 pub struct Launch {
     /// `None` runs the user's login shell.
     pub program: Option<(String, Vec<String>)>,
+    /// Where it starts. `None` means the app's own working directory.
+    pub directory: Option<PathBuf>,
 }
 
 impl Launch {
     pub fn shell(configured: &str) -> Self {
         let configured = configured.trim();
         let program = (!configured.is_empty()).then(|| (configured.to_string(), Vec::new()));
-        Self { program }
+        Self {
+            program,
+            directory: None,
+        }
     }
 
     pub fn command(program: &str, args: Vec<String>) -> Self {
         Self {
             program: Some((program.to_string(), args)),
+            directory: None,
         }
     }
+
+    /// Starts in `directory` if it still exists.
+    pub fn in_directory(mut self, directory: Option<&Path>) -> Self {
+        self.directory = directory.filter(|d| d.is_dir()).map(Path::to_path_buf);
+        self
+    }
+}
+
+/// The current working directory of process `pid`.
+#[cfg(target_os = "linux")]
+fn process_directory(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// The current working directory of process `pid`. macOS has no /proc, and
+/// lsof ships with it.
+#[cfg(not(target_os = "linux"))]
+fn process_directory(pid: u32) -> Option<PathBuf> {
+    let output = std::process::Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix('n'))
+        .map(PathBuf::from)
 }
 
 /// A link on screen, from `start` to `end` inclusive, in grid coordinates.
@@ -78,6 +112,8 @@ pub struct Terminal {
     /// Set by the running program through an escape sequence.
     pub title: Option<String>,
     pub exit: Option<ExitStatus>,
+    /// The process started in the terminal, such as the shell.
+    pid: u32,
     size: (usize, usize),
     selecting: bool,
     held_button: Option<u8>,
@@ -124,9 +160,9 @@ impl Terminal {
             shell: launch
                 .program
                 .map(|(program, args)| tty::Shell::new(program, args)),
+            working_directory: launch.directory,
             drain_on_exit: true,
             env,
-            ..Default::default()
         };
         let window_size = WindowSize {
             num_lines: rows as u16,
@@ -135,6 +171,7 @@ impl Terminal {
             cell_height: 16,
         };
         let pty = tty::new(&options, window_size, 0).map_err(|e| e.to_string())?;
+        let pid = pty.child().id();
         let event_loop =
             EventLoop::new(term.clone(), listener, pty, true, false).map_err(|e| e.to_string())?;
         let sender = event_loop.channel();
@@ -146,6 +183,7 @@ impl Terminal {
             events,
             title: None,
             exit: None,
+            pid,
             size: INITIAL_SIZE,
             selecting: false,
             held_button: None,
@@ -164,6 +202,14 @@ impl Terminal {
         if !bytes.is_empty() {
             let _ = self.sender.send(Msg::Input(bytes.into()));
         }
+    }
+
+    /// The directory the shell is in now, while it's running.
+    pub fn directory(&self) -> Option<PathBuf> {
+        if self.exit.is_some() {
+            return None;
+        }
+        process_directory(self.pid)
     }
 
     pub fn mode(&self) -> TermMode {
@@ -665,6 +711,22 @@ mod tests {
         let link = terminal.link_at(point(0, 2)).unwrap();
         assert_eq!(link.uri, "https://example.com");
         assert_eq!((link.start, link.end), (point(0, 0), point(0, 4)));
+    }
+
+    #[test]
+    fn starts_in_the_given_directory_and_reports_it() {
+        let ctx = Context::default();
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        let launch =
+            Launch::command("sh", vec!["-c".into(), "sleep 5".into()]).in_directory(Some(&dir));
+        let terminal = Terminal::spawn(&ctx, launch, 100).unwrap();
+        assert_eq!(terminal.directory().unwrap().canonicalize().unwrap(), dir);
+    }
+
+    #[test]
+    fn missing_directories_are_ignored() {
+        let launch = Launch::shell("").in_directory(Some(Path::new("/no/such/dir/here")));
+        assert!(launch.directory.is_none());
     }
 
     #[test]

@@ -1,5 +1,10 @@
-//! The window: three panes, their tabs, and the sessions and settings dialogs.
+//! The window: the panes, their tabs, and the sessions and settings dialogs.
+//!
+//! Two layouts share the main pane on the left. The SSH view puts btop and a
+//! local terminal on the right; the SFTP view puts the selected server's files
+//! there instead.
 
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -10,15 +15,21 @@ use egui::{
 };
 
 use crate::btop::{BtopPane, BtopState};
-use crate::config::{Config, SshSession, new_session_id};
+use crate::config::{
+    Config, SavedTab, SshSession, Workspace, default_download_dir, new_session_id,
+};
 use crate::input;
 use crate::links;
 use crate::render::{self, FONT_BOLD, FONT_REGULAR, PaintOptions};
 use crate::secrets;
+use crate::sftp::{Entry, SftpBrowser};
+use crate::sftp_view::{self, SftpAction};
 use crate::ssh::{self, SshTarget};
+use crate::tabs::{TabEvent, TabLabel, tab_strip};
 use crate::terminal::{Launch, Terminal};
 use crate::theme::{self, Theme};
 use crate::update::{self, Status as UpdateStatus, Updater};
+use crate::utils::{move_item, truncate};
 
 const HEADER_HEIGHT: f32 = 30.0;
 const GAP: f32 = 6.0;
@@ -77,6 +88,22 @@ enum Pane {
     Main,
     Btop,
     Local,
+    Sftp,
+}
+
+/// What the right side of the window shows.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// btop above a local terminal.
+    Ssh,
+    /// The files of the server selected on the left.
+    Sftp,
+}
+
+/// A download waiting for the user to confirm it.
+struct PendingDownload {
+    tab: u64,
+    entry: Entry,
 }
 
 /// A saved password on its way to the ssh password prompt.
@@ -107,11 +134,32 @@ impl SavedPassword {
 }
 
 struct MainTab {
+    /// Stays the same when the tab is moved.
+    id: u64,
     target: Option<SshTarget>,
     terminal: Terminal,
     btop: BtopPane,
+    /// Opened the first time the SFTP view shows this tab.
+    sftp: Option<SftpBrowser>,
+    /// The folder the SFTP view starts in, when reopened from the last run.
+    sftp_start: Option<String>,
     ended: bool,
     password: SavedPassword,
+}
+
+struct LocalTab {
+    /// Stays the same when the tab is moved.
+    id: u64,
+    terminal: Terminal,
+}
+
+impl LocalTab {
+    fn title(&self, index: usize) -> String {
+        self.terminal
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("shell {}", index + 1))
+    }
 }
 
 impl MainTab {
@@ -188,6 +236,9 @@ enum Action {
     NewLocal,
     CloseLocal(usize),
     RefreshBtop,
+    MoveMain(usize, usize),
+    MoveLocal(usize, usize),
+    ToggleView,
 }
 
 /// The sessions dialog's edit form: which entry it edits, if any, and the draft.
@@ -218,9 +269,12 @@ pub struct App {
     theme: Theme,
     main_tabs: Vec<MainTab>,
     active_main: usize,
-    local_tabs: Vec<Terminal>,
+    local_tabs: Vec<LocalTab>,
     active_local: usize,
+    next_tab_id: u64,
     focus: Pane,
+    view: View,
+    pending_download: Option<PendingDownload>,
     actions: Vec<Action>,
     sessions_open: bool,
     settings_open: bool,
@@ -335,126 +389,6 @@ fn apply_visuals(ctx: &Context, theme: &Theme) {
     visuals.selection.bg_fill = theme.selection;
     visuals.override_text_color = Some(theme.foreground);
     ctx.set_visuals(visuals);
-}
-
-fn truncate(title: &str, max: usize) -> String {
-    if title.chars().count() <= max {
-        return title.to_string();
-    }
-    let mut short: String = title.chars().take(max - 1).collect();
-    short.push('…');
-    short
-}
-
-enum TabEvent {
-    Select(usize),
-    Close(usize),
-}
-
-/// Draws one tab: its title, a close mark inside it, and a line on its right.
-fn tab(ui: &mut Ui, id: Id, title: &str, active: bool, theme: &Theme) -> (egui::Response, bool) {
-    const PADDING: f32 = 10.0;
-    const CLOSE_SIZE: f32 = 18.0;
-    const CLOSE_ARM: f32 = 3.5;
-
-    let line = theme.foreground.gamma_multiply(0.25);
-    let dimmed = theme.foreground.gamma_multiply(0.65);
-    let text_color = if active { theme.foreground } else { dimmed };
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(truncate(title, 22), font, text_color);
-    let width = PADDING + galley.size().x + 4.0 + CLOSE_SIZE + 4.0;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
-    let close_center = pos2(rect.right() - 4.0 - CLOSE_SIZE / 2.0, rect.center().y);
-    let close_rect = Rect::from_center_size(close_center, vec2(CLOSE_SIZE, CLOSE_SIZE));
-    let close = ui
-        .interact(close_rect, id.with("close"), Sense::click())
-        .on_hover_text("Close tab");
-
-    // Stay inside the pane's own border lines.
-    let fill_rect = rect.shrink2(vec2(0.0, 1.0));
-    if active {
-        ui.painter().rect_filled(fill_rect, 0.0, theme.selection);
-    } else if response.contains_pointer() {
-        ui.painter()
-            .rect_filled(fill_rect, 0.0, theme.foreground.gamma_multiply(0.08));
-    }
-    ui.painter().vline(
-        rect.right() - 0.5,
-        fill_rect.y_range(),
-        Stroke::new(1.0, line),
-    );
-    let text_pos = pos2(
-        rect.left() + PADDING,
-        rect.center().y - galley.size().y / 2.0,
-    );
-    ui.painter().galley(text_pos, galley, text_color);
-
-    let mark_color = if close.contains_pointer() {
-        theme.ansi[9]
-    } else {
-        text_color
-    };
-    let stroke = Stroke::new(1.4, mark_color);
-    for (dx, dy) in [(CLOSE_ARM, CLOSE_ARM), (CLOSE_ARM, -CLOSE_ARM)] {
-        let arm = vec2(dx, dy);
-        ui.painter()
-            .line_segment([close_center - arm, close_center + arm], stroke);
-    }
-
-    let closed = close.clicked();
-    (response.on_hover_text(title), closed)
-}
-
-/// Draws the tabs, scrolling sideways when they don't fit. `reserve` is the
-/// width to leave free after them, so a + button stays visible.
-fn tab_strip(
-    ui: &mut Ui,
-    salt: &str,
-    titles: &[String],
-    active: usize,
-    theme: &Theme,
-    reserve: f32,
-) -> Option<TabEvent> {
-    let mut event = None;
-    let revealed_id = Id::unique((salt, "revealed"));
-    let current = (active, titles.len());
-    // Bring the active tab into view only when it changes, not on every frame,
-    // or the strip could never be scrolled away from it.
-    let reveal = ui.data_mut(|d| {
-        let changed = d.get_temp::<(usize, usize)>(revealed_id) != Some(current);
-        d.insert_temp(revealed_id, current);
-        changed
-    });
-    let max_width = (ui.available_width() - reserve).max(0.0);
-    ui.scope(|ui| {
-        ui.style_mut().always_scroll_the_only_direction = true;
-        ui.spacing_mut().item_spacing.x = 0.0;
-        egui::ScrollArea::horizontal()
-            .id_salt(salt)
-            .max_width(max_width)
-            .auto_shrink([true, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (index, title) in titles.iter().enumerate() {
-                        let is_active = index == active;
-                        let id = Id::unique((salt, index));
-                        let (response, closed) = tab(ui, id, title, is_active, theme);
-                        if is_active && reveal {
-                            ui.scroll_to_rect(response.rect, None);
-                        }
-                        if closed {
-                            event = Some(TabEvent::Close(index));
-                        } else if response.clicked() {
-                            event = Some(TabEvent::Select(index));
-                        }
-                    }
-                });
-            });
-    });
-    event
 }
 
 /// Draws the pane's chrome. Returns the header and body areas.
@@ -577,7 +511,6 @@ impl App {
             }
         };
 
-        let sessions_open = !config.sessions.is_empty();
         let mut app = Self {
             config,
             theme,
@@ -585,9 +518,12 @@ impl App {
             active_main: 0,
             local_tabs: Vec::new(),
             active_local: 0,
+            next_tab_id: 0,
             focus: Pane::Main,
+            view: View::Ssh,
+            pending_download: None,
             actions: Vec::new(),
-            sessions_open,
+            sessions_open: false,
             settings_open: false,
             editor: None,
             background,
@@ -598,15 +534,102 @@ impl App {
             fullscreen: false,
             updater: Updater::new(),
         };
-        app.open_main(ctx, None);
-        app.open_local(ctx);
+        app.restore(ctx);
+        // Offer the saved sessions, unless some are already connecting.
+        app.sessions_open =
+            !app.config.sessions.is_empty() && app.main_tabs.iter().all(|tab| tab.target.is_none());
         app
     }
 
-    fn spawn_main(&mut self, ctx: &Context, target: Option<&SshTarget>) -> Option<Terminal> {
+    /// Reopens the tabs from the last run, in the same order and folders.
+    /// SSH tabs connect again. Always leaves at least one tab in each pane.
+    fn restore(&mut self, ctx: &Context) {
+        let workspace = std::mem::take(&mut self.config.workspace);
+        if self.config.restore_tabs {
+            for saved in &workspace.main_tabs {
+                let session = match &saved.session_id {
+                    // A session deleted since then can't be reopened.
+                    Some(id) => match self.config.sessions.iter().find(|s| &s.id == id) {
+                        Some(session) => Some(session.clone()),
+                        None => continue,
+                    },
+                    None => None,
+                };
+                self.open_main(ctx, session, saved.directory.as_deref());
+                if let Some(tab) = self.main_tabs.last_mut() {
+                    tab.sftp_start = saved.sftp_path.clone();
+                }
+            }
+            for saved in &workspace.local_tabs {
+                self.open_local(ctx, saved.directory.as_deref());
+            }
+            let last = |len: usize| len.saturating_sub(1);
+            self.active_main = workspace.active_main.min(last(self.main_tabs.len()));
+            self.active_local = workspace.active_local.min(last(self.local_tabs.len()));
+            if workspace.sftp_view {
+                self.view = View::Sftp;
+            }
+        }
+        if self.main_tabs.is_empty() {
+            self.open_main(ctx, None, None);
+        }
+        if self.local_tabs.is_empty() {
+            self.open_local(ctx, None);
+        }
+        self.focus = Pane::Main;
+    }
+
+    /// The open tabs, to reopen next time.
+    fn workspace(&self) -> Workspace {
+        let main_tabs = self
+            .main_tabs
+            .iter()
+            .map(|tab| SavedTab {
+                session_id: tab.target.as_ref().map(|t| t.session.id.clone()),
+                // An ssh tab's directory is the local one ssh was started in.
+                directory: tab
+                    .target
+                    .is_none()
+                    .then(|| tab.terminal.directory())
+                    .flatten(),
+                sftp_path: tab
+                    .sftp
+                    .as_ref()
+                    .and_then(|browser| browser.path.clone())
+                    .or_else(|| tab.sftp_start.clone()),
+            })
+            .collect();
+        let local_tabs = self
+            .local_tabs
+            .iter()
+            .map(|tab| SavedTab {
+                directory: tab.terminal.directory(),
+                ..Default::default()
+            })
+            .collect();
+        Workspace {
+            main_tabs,
+            active_main: self.active_main,
+            local_tabs,
+            active_local: self.active_local,
+            sftp_view: self.view == View::Sftp,
+        }
+    }
+
+    fn new_tab_id(&mut self) -> u64 {
+        self.next_tab_id += 1;
+        self.next_tab_id
+    }
+
+    fn spawn_main(
+        &mut self,
+        ctx: &Context,
+        target: Option<&SshTarget>,
+        directory: Option<&Path>,
+    ) -> Option<Terminal> {
         let launch = match target {
             Some(target) => Launch::command("ssh", target.main_args()),
-            None => Launch::shell(&self.config.local_shell),
+            None => Launch::shell(&self.config.local_shell).in_directory(directory),
         };
         match Terminal::spawn(ctx, launch, self.config.scrollback) {
             Ok(terminal) => Some(terminal),
@@ -617,15 +640,20 @@ impl App {
         }
     }
 
-    fn open_main(&mut self, ctx: &Context, session: Option<SshSession>) {
+    /// `directory` is where a local shell starts.
+    fn open_main(&mut self, ctx: &Context, session: Option<SshSession>, directory: Option<&Path>) {
         let password = SavedPassword::load(ctx, session.as_ref());
         let target = session.map(SshTarget::new);
-        if let Some(terminal) = self.spawn_main(ctx, target.as_ref()) {
+        if let Some(terminal) = self.spawn_main(ctx, target.as_ref(), directory) {
             let btop = BtopPane::new(target.clone());
+            let id = self.new_tab_id();
             self.main_tabs.push(MainTab {
+                id,
                 target,
                 terminal,
                 btop,
+                sftp: None,
+                sftp_start: None,
                 ended: false,
                 password,
             });
@@ -634,14 +662,12 @@ impl App {
         }
     }
 
-    fn open_local(&mut self, ctx: &Context) {
-        match Terminal::spawn(
-            ctx,
-            Launch::shell(&self.config.local_shell),
-            self.config.scrollback,
-        ) {
+    fn open_local(&mut self, ctx: &Context, directory: Option<&Path>) {
+        let launch = Launch::shell(&self.config.local_shell).in_directory(directory);
+        match Terminal::spawn(ctx, launch, self.config.scrollback) {
             Ok(terminal) => {
-                self.local_tabs.push(terminal);
+                let id = self.new_tab_id();
+                self.local_tabs.push(LocalTab { id, terminal });
                 self.active_local = self.local_tabs.len() - 1;
             }
             Err(err) => self.status = Some(format!("Could not start the terminal: {err}")),
@@ -697,10 +723,13 @@ impl App {
                 }
             }
             tab.btop.poll(ctx, theme, scrollback);
+            if let Some(browser) = &mut tab.sftp {
+                browser.poll();
+            }
         }
-        for (index, terminal) in self.local_tabs.iter_mut().enumerate() {
-            terminal.poll(ctx, theme);
-            if terminal.exit.is_some() {
+        for (index, tab) in self.local_tabs.iter_mut().enumerate() {
+            tab.terminal.poll(ctx, theme);
+            if tab.terminal.exit.is_some() {
                 self.actions.push(Action::CloseLocal(index));
             }
         }
@@ -715,19 +744,29 @@ impl App {
         });
         for action in actions {
             match action {
-                Action::NewMainLocal => self.open_main(ctx, None),
-                Action::Connect(session) => self.open_main(ctx, Some(session)),
+                Action::NewMainLocal => self.open_main(ctx, None, None),
+                Action::Connect(session) => self.open_main(ctx, Some(session), None),
                 Action::CloseMain(index) => self.close_main(index),
                 Action::Reconnect(index) => self.reconnect(ctx, index),
-                Action::NewLocal => self.open_local(ctx),
+                Action::NewLocal => self.open_local(ctx, None),
                 Action::CloseLocal(index) => self.close_local(index),
                 Action::RefreshBtop => {
                     if let Some(tab) = self.main_tabs.get_mut(self.active_main)
                         && !tab.ended
                     {
-                        tab.btop.refresh();
+                        match (self.view, &mut tab.sftp) {
+                            (View::Sftp, Some(browser)) => browser.refresh(ctx),
+                            _ => tab.btop.refresh(),
+                        }
                     }
                 }
+                Action::MoveMain(from, to) => {
+                    move_item(&mut self.main_tabs, &mut self.active_main, from, to);
+                }
+                Action::MoveLocal(from, to) => {
+                    move_item(&mut self.local_tabs, &mut self.active_local, from, to);
+                }
+                Action::ToggleView => self.toggle_view(),
             }
         }
     }
@@ -742,13 +781,28 @@ impl App {
                 .find(|s| s.id == target.session.id)
         });
         let password = SavedPassword::load(ctx, saved);
-        if let Some(terminal) = self.spawn_main(ctx, target.as_ref())
+        if let Some(terminal) = self.spawn_main(ctx, target.as_ref(), None)
             && let Some(tab) = self.main_tabs.get_mut(index)
         {
             tab.terminal = terminal;
             tab.ended = false;
             tab.password = password;
             tab.btop.refresh();
+            tab.sftp = None;
+        }
+    }
+
+    fn toggle_view(&mut self) {
+        self.view = match self.view {
+            View::Ssh => View::Sftp,
+            View::Sftp => View::Ssh,
+        };
+        // The right side changed, so focus can't stay on a pane that's gone.
+        if self.focus != Pane::Main {
+            self.focus = match self.view {
+                View::Ssh => Pane::Btop,
+                View::Sftp => Pane::Sftp,
+            };
         }
     }
 
@@ -758,7 +812,11 @@ impl App {
                 .main_tabs
                 .get_mut(self.active_main)
                 .map(|t| &mut t.terminal),
-            Pane::Local => self.local_tabs.get_mut(self.active_local),
+            Pane::Local => self
+                .local_tabs
+                .get_mut(self.active_local)
+                .map(|t| &mut t.terminal),
+            Pane::Sftp => None,
             Pane::Btop => match self
                 .main_tabs
                 .get_mut(self.active_main)
@@ -825,9 +883,15 @@ impl App {
                 _ => Action::CloseMain(self.active_main),
             }),
             Key::R => self.actions.push(Action::RefreshBtop),
+            Key::S => self.actions.push(Action::ToggleView),
             Key::Num1 => self.focus = Pane::Main,
-            Key::Num2 => self.focus = Pane::Btop,
-            Key::Num3 => self.focus = Pane::Local,
+            Key::Num2 => {
+                self.focus = match self.view {
+                    View::Ssh => Pane::Btop,
+                    View::Sftp => Pane::Sftp,
+                }
+            }
+            Key::Num3 if self.view == View::Ssh => self.focus = Pane::Local,
             _ => return false,
         }
         true
@@ -929,6 +993,18 @@ impl App {
                 self.fullscreen = !self.fullscreen;
                 ui.ctx()
                     .send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            let shortcut = if MACOS { "Cmd+S" } else { "Ctrl+Shift+S" };
+            let (label, hint) = match self.view {
+                View::Ssh => ("SFTP", "Browse and download the selected server's files"),
+                View::Sftp => ("SSH", "Back to btop and the local terminal"),
+            };
+            if ui
+                .button(label)
+                .on_hover_text(format!("{hint} ({shortcut})"))
+                .clicked()
+            {
+                self.toggle_view();
             }
             self.update_notice(ui);
             if let Some(status) = self.status.clone() {
@@ -1041,17 +1117,27 @@ impl App {
             UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))),
             |ui| {
                 ui.horizontal_centered(|ui| {
-                    let titles: Vec<String> = self.main_tabs.iter().map(MainTab::title).collect();
+                    let labels: Vec<TabLabel> = self
+                        .main_tabs
+                        .iter()
+                        .map(|tab| TabLabel {
+                            id: tab.id,
+                            title: tab.title(),
+                        })
+                        .collect();
                     match tab_strip(
                         ui,
                         "main-tabs",
-                        &titles,
+                        &labels,
                         self.active_main,
                         &self.theme,
                         PLUS_BUTTON_ROOM,
                     ) {
                         Some(TabEvent::Select(index)) => self.active_main = index,
                         Some(TabEvent::Close(index)) => self.actions.push(Action::CloseMain(index)),
+                        Some(TabEvent::Move(from, to)) => {
+                            self.actions.push(Action::MoveMain(from, to))
+                        }
                         None => {}
                     }
                     ui.menu_button("+", |ui| {
@@ -1211,20 +1297,19 @@ impl App {
             UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))),
             |ui| {
                 ui.horizontal_centered(|ui| {
-                    let titles: Vec<String> = self
+                    let labels: Vec<TabLabel> = self
                         .local_tabs
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| {
-                            t.title
-                                .clone()
-                                .unwrap_or_else(|| format!("shell {}", i + 1))
+                        .map(|(index, tab)| TabLabel {
+                            id: tab.id,
+                            title: tab.title(index),
                         })
                         .collect();
                     match tab_strip(
                         ui,
                         "local-tabs",
-                        &titles,
+                        &labels,
                         self.active_local,
                         &self.theme,
                         PLUS_BUTTON_ROOM,
@@ -1232,6 +1317,9 @@ impl App {
                         Some(TabEvent::Select(index)) => self.active_local = index,
                         Some(TabEvent::Close(index)) => {
                             self.actions.push(Action::CloseLocal(index))
+                        }
+                        Some(TabEvent::Move(from, to)) => {
+                            self.actions.push(Action::MoveLocal(from, to))
                         }
                         None => {}
                     }
@@ -1242,7 +1330,7 @@ impl App {
             },
         );
 
-        let Some(terminal) = self.local_tabs.get_mut(self.active_local) else {
+        let Some(LocalTab { terminal, .. }) = self.local_tabs.get_mut(self.active_local) else {
             centered_message(ui, body, "No terminal open. Use + to open one.");
             return;
         };
@@ -1255,6 +1343,121 @@ impl App {
         };
         let response = show_terminal(ui, body, terminal, &view);
         self.after_terminal(response, Pane::Local);
+    }
+
+    fn sftp_pane(&mut self, ui: &mut Ui, rect: Rect) {
+        let focused = self.focus == Pane::Sftp;
+        let (header, body) = pane_frame(ui, rect, focused, &self.theme, self.strength());
+        let ctx = ui.ctx().clone();
+        let download_folder = self.config.download_folder();
+        let active = self.active_main;
+        let tab = self.main_tabs.get_mut(active);
+        let title = tab
+            .as_deref()
+            .map_or("no session".to_string(), MainTab::title);
+
+        ui.scope_builder(
+            UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 0.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(format!("SFTP — {}", truncate(&title, 40)));
+                    let Some(browser) = tab.and_then(|t| t.sftp.as_mut()) else {
+                        return;
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button("Refresh")
+                            .on_hover_text("List this folder again (Ctrl+Shift+R)")
+                            .clicked()
+                        {
+                            browser.refresh(&ctx);
+                        }
+                        ui.checkbox(&mut browser.show_hidden, "Show hidden");
+                    });
+                });
+            },
+        );
+
+        // Only counts when no dialog covers the pane.
+        if ui.rect_contains_pointer(rect) && ctx.input(|i| i.pointer.any_pressed()) {
+            self.focus = Pane::Sftp;
+        }
+
+        let Some(tab) = self.main_tabs.get_mut(active) else {
+            centered_message(
+                ui,
+                body,
+                "Open an SSH session on the left to browse its files.",
+            );
+            return;
+        };
+        let Some(target) = tab.target.clone() else {
+            centered_message(
+                ui,
+                body,
+                "This is a local shell. Select or open an SSH session on the left to browse its files.",
+            );
+            return;
+        };
+        if tab.ended {
+            centered_message(ui, body, "The session has ended. Reconnect it on the left.");
+            return;
+        }
+        if !target.is_logged_in() {
+            // Nothing else wakes the UI while the user types a password.
+            ctx.request_repaint_after(Duration::from_millis(250));
+            centered_message(ui, body, "Waiting for login in the main terminal…");
+            return;
+        }
+        let tab_id = tab.id;
+        let browser = tab
+            .sftp
+            .get_or_insert_with(|| SftpBrowser::new(&ctx, &target, tab.sftp_start.take()));
+        match sftp_view::show(ui, body, browser, &self.theme, &download_folder) {
+            Some(SftpAction::Open(name)) => browser.open(&ctx, &name),
+            Some(SftpAction::Up) => browser.up(&ctx),
+            Some(SftpAction::GoTo(path)) => browser.go_to(&ctx, Some(path)),
+            Some(SftpAction::Refresh) => browser.refresh(&ctx),
+            Some(SftpAction::Download(entry)) => {
+                self.pending_download = Some(PendingDownload { tab: tab_id, entry });
+            }
+            None => {}
+        }
+    }
+
+    /// Asks before downloading what the user picked in the SFTP view.
+    fn download_dialog(&mut self, ctx: &Context) {
+        let Some(pending) = &self.pending_download else {
+            return;
+        };
+        let folder = self.config.download_folder();
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let modal = egui::Modal::new(Id::unique("sftp-download")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Download");
+            ui.add_space(4.0);
+            ui.label(sftp_view::confirm_message(&pending.entry));
+            ui.small(format!("It will be saved in {}", folder.display()));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                confirmed = ui.button("Download").clicked();
+                cancelled = ui.button("Cancel").clicked();
+            });
+        });
+        if cancelled || modal.should_close() {
+            self.pending_download = None;
+        } else if confirmed && let Some(pending) = self.pending_download.take() {
+            let browser = self
+                .main_tabs
+                .iter_mut()
+                .find(|tab| tab.id == pending.tab)
+                .and_then(|tab| tab.sftp.as_mut());
+            match browser {
+                Some(browser) => browser.download(ctx, &pending.entry, &folder),
+                None => self.status = Some("The session closed before the download.".into()),
+            }
+        }
     }
 
     fn sessions_window(&mut self, ctx: &Context) {
@@ -1509,6 +1712,27 @@ impl App {
                             .changed();
                         ui.end_row();
 
+                        ui.label("Download folder");
+                        let default_folder = default_download_dir();
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut config.download_dir)
+                                    .hint_text(default_folder.display().to_string()),
+                            )
+                            .on_hover_text("Where SFTP downloads are saved. Empty means Downloads.")
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Reopen tabs on start");
+                        changed |= ui
+                            .checkbox(&mut config.restore_tabs, "")
+                            .on_hover_text(
+                                "Reopen the terminals and SSH sessions that were open when the \
+                                 app closed, in the same folders",
+                            )
+                            .changed();
+                        ui.end_row();
+
                         ui.label("Scrollback lines");
                         changed |= ui
                             .add(
@@ -1673,7 +1897,8 @@ impl eframe::App for App {
         let has_keyboard = Self::claim_keyboard(ui);
         // A newly focused text field shouldn't also send its keys to a terminal.
         let events = ctx.input(|i| i.events.clone());
-        if has_keyboard {
+        // While the download dialog is open, keys belong to it.
+        if has_keyboard && self.pending_download.is_none() {
             self.keyboard(&ctx, &events);
         }
 
@@ -1695,6 +1920,16 @@ impl eframe::App for App {
                 let split_x = (area.left() + area.width() * self.config.split_x).round();
                 let left = Rect::from_min_max(area.min, pos2(split_x - GAP / 2.0, area.bottom()));
                 let right = Rect::from_min_max(pos2(split_x + GAP / 2.0, area.top()), area.max);
+                let vertical = Rect::from_min_max(
+                    pos2(left.right(), area.top()),
+                    pos2(right.left(), area.bottom()),
+                );
+                if self.view == View::Sftp {
+                    self.main_pane(ui, left, &events);
+                    self.sftp_pane(ui, right);
+                    self.divider(ui, vertical, "split-x", true, area);
+                    return;
+                }
                 let split_y = (right.top() + right.height() * self.config.split_y).round();
                 let top = Rect::from_min_max(right.min, pos2(right.right(), split_y - GAP / 2.0));
                 let bottom = Rect::from_min_max(pos2(right.left(), split_y + GAP / 2.0), right.max);
@@ -1703,10 +1938,6 @@ impl eframe::App for App {
                 self.btop_pane(ui, top, &events);
                 self.local_pane(ui, bottom, &events);
 
-                let vertical = Rect::from_min_max(
-                    pos2(left.right(), area.top()),
-                    pos2(right.left(), area.bottom()),
-                );
                 let horizontal = Rect::from_min_max(
                     pos2(right.left(), top.bottom()),
                     pos2(right.right(), bottom.top()),
@@ -1721,6 +1952,7 @@ impl eframe::App for App {
         if self.settings_open {
             self.settings_window(&ctx);
         }
+        self.download_dialog(&ctx);
         self.run_actions(&ctx);
 
         if let Some(since) = self.dirty_since {
@@ -1733,9 +1965,13 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if self.dirty_since.is_some() {
-            self.save_now();
-        }
+        // Read before anything is closed, while the shells still run.
+        self.config.workspace = if self.config.restore_tabs {
+            self.workspace()
+        } else {
+            Workspace::default()
+        };
+        self.save_now();
         for tab in &mut self.main_tabs {
             // Done here, synchronously: threads wouldn't outlive the process.
             if let Some(target) = tab.target.take() {

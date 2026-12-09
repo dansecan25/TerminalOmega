@@ -79,6 +79,30 @@ impl SshSession {
     }
 }
 
+/// A tab open when the app last closed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTab {
+    /// The saved session it was connected to. `None` for a local shell.
+    pub session_id: Option<String>,
+    /// A local shell's working directory.
+    pub directory: Option<PathBuf>,
+    /// The folder its SFTP view showed.
+    pub sftp_path: Option<String>,
+}
+
+/// The tabs open when the app last closed, so the next start reopens them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Workspace {
+    pub main_tabs: Vec<SavedTab>,
+    pub active_main: usize,
+    pub local_tabs: Vec<SavedTab>,
+    pub active_local: usize,
+    /// The SFTP view was showing instead of btop and the local terminals.
+    pub sftp_view: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -101,6 +125,11 @@ pub struct Config {
     pub split_y: f32,
     /// Look for new releases and download them in the background.
     pub auto_update: bool,
+    /// Where SFTP downloads are saved. Empty means the Downloads folder.
+    pub download_dir: String,
+    /// Reopen the tabs that were open when the app closed.
+    pub restore_tabs: bool,
+    pub workspace: Workspace,
 }
 
 impl Default for Config {
@@ -119,6 +148,9 @@ impl Default for Config {
             split_x: 0.5,
             split_y: 0.5,
             auto_update: true,
+            download_dir: String::new(),
+            restore_tabs: true,
+            workspace: Workspace::default(),
         }
     }
 }
@@ -131,7 +163,34 @@ fn config_path() -> Option<PathBuf> {
     )
 }
 
+/// The system's Downloads folder, or `~/Downloads` where it has none.
+pub fn default_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}
+
+/// Expands a leading `~` to the home folder.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    }
+}
+
 impl Config {
+    /// Where SFTP downloads go.
+    pub fn download_folder(&self) -> PathBuf {
+        let configured = self.download_dir.trim();
+        if configured.is_empty() {
+            default_download_dir()
+        } else {
+            expand_home(configured)
+        }
+    }
+
     /// Loads the config. An unreadable file is moved aside instead of being
     /// overwritten, and the returned warning tells the user where it went.
     pub fn load() -> (Self, Option<String>) {
@@ -215,5 +274,44 @@ mod tests {
         let config: Config = serde_json::from_str(r#"{"font_size": 18.0}"#).unwrap();
         assert_eq!(config.font_size, 18.0);
         assert_eq!(config.split_x, 0.5);
+        assert_eq!(config.download_folder(), default_download_dir());
+    }
+
+    #[test]
+    fn workspace_survives_a_save() {
+        let config = Config {
+            workspace: Workspace {
+                main_tabs: vec![SavedTab {
+                    session_id: Some("abc".into()),
+                    sftp_path: Some("/var/log".into()),
+                    ..Default::default()
+                }],
+                local_tabs: vec![SavedTab {
+                    directory: Some("/tmp".into()),
+                    ..Default::default()
+                }],
+                active_local: 0,
+                sftp_view: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+    }
+
+    #[test]
+    fn download_folder_expands_home() {
+        let home = dirs::home_dir().unwrap();
+        let config = Config {
+            download_dir: "~/Saved".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.download_folder(), home.join("Saved"));
+        let config = Config {
+            download_dir: "/srv/files".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.download_folder(), PathBuf::from("/srv/files"));
     }
 }

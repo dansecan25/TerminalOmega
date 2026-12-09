@@ -8,6 +8,7 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use egui::epaint::{Mesh, PathShape, PathStroke};
 use egui::{Color32, Context, FontFamily, FontId, Painter, Pos2, Rect, Shape, pos2, vec2};
 
+use crate::emoji;
 use crate::terminal::Terminal;
 use crate::theme::Theme;
 
@@ -220,6 +221,28 @@ fn draw_braille(mesh: &mut Mesh, c: char, r: Rect, color: Color32) -> bool {
     true
 }
 
+/// A cell that may be drawn as a color emoji, with the text to draw instead
+/// if the emoji font has no picture for it.
+struct EmojiCell {
+    rect: Rect,
+    c: char,
+    text: String,
+    font: FontId,
+    fg: Color32,
+}
+
+/// A laid-out character, centered vertically in its cell.
+fn glyph_shape(
+    galley: std::sync::Arc<egui::Galley>,
+    rect: Rect,
+    snap: &Snap,
+    fg: Color32,
+) -> Shape {
+    let offset = ((rect.height() - galley.size().y) / 2.0).max(0.0);
+    let pos = pos2(rect.left(), snap.at(rect.top() + offset));
+    Shape::galley(pos, galley, fg)
+}
+
 pub struct PaintOptions<'a> {
     pub theme: &'a Theme,
     pub font_size: f32,
@@ -263,6 +286,7 @@ pub fn paint(painter: &Painter, origin: Pos2, terminal: &Terminal, options: &Pai
     let mut foreground = Mesh::default();
     let mut curves = Vec::new();
     let mut glyphs = Vec::new();
+    let mut emoji_cells = Vec::new();
     let regular = font_id(font_size, false);
     let bold = font_id(font_size, true);
     let link = terminal.hovered_link.as_ref();
@@ -337,8 +361,9 @@ pub fn paint(painter: &Painter, origin: Pos2, terminal: &Terminal, options: &Pai
                 continue;
             }
 
+            let extra = indexed.cell.zerowidth();
             let mut text = String::from(c);
-            if let Some(extra) = indexed.cell.zerowidth() {
+            if let Some(extra) = extra {
                 text.extend(extra);
             }
             let font = if flags.contains(Flags::BOLD) {
@@ -346,17 +371,43 @@ pub fn paint(painter: &Painter, origin: Pos2, terminal: &Terminal, options: &Pai
             } else {
                 &regular
             };
+            let wide = flags.contains(Flags::WIDE_CHAR);
+            if fg != Color32::TRANSPARENT && emoji::wants_color(wide, extra) {
+                // Textures can't be made while the fonts are locked.
+                emoji_cells.push(EmojiCell {
+                    rect,
+                    c,
+                    text,
+                    font: font.clone(),
+                    fg,
+                });
+                continue;
+            }
             let galley = fonts.layout_no_wrap(text, font.clone(), fg);
-            let offset = ((rect.height() - galley.size().y) / 2.0).max(0.0);
-            let pos = pos2(rect.left(), snap.at(rect.top() + offset));
-            glyphs.push(Shape::galley(pos, galley, fg));
+            glyphs.push(glyph_shape(galley, rect, &snap, fg));
         }
     });
+
+    let ctx = painter.ctx();
+    let mut pictures = Vec::new();
+    for cell in emoji_cells {
+        match emoji::texture(ctx, cell.c) {
+            Some((texture, size)) => pictures.push((texture, emoji::fit(cell.rect, size))),
+            None => {
+                let galley = painter.layout_no_wrap(cell.text, cell.font, cell.fg);
+                glyphs.push(glyph_shape(galley, cell.rect, &snap, cell.fg));
+            }
+        }
+    }
 
     painter.add(Shape::mesh(background));
     painter.extend(curves);
     painter.add(Shape::mesh(foreground));
     painter.extend(glyphs);
+    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    for (texture, rect) in pictures {
+        painter.image(texture, rect, whole, Color32::WHITE);
+    }
 
     if let Some(point) = cursor_point {
         let row = (point.line.0 + display_offset as i32) as usize;

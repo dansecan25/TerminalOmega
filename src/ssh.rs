@@ -136,6 +136,40 @@ impl SshTarget {
         args
     }
 
+    /// Arguments for `sftp` in batch mode, reading its commands from stdin and
+    /// riding on the main terminal's connection like btop does. sftp spells
+    /// some options differently from ssh: `-P` for the port and no `-l`.
+    pub fn sftp_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            "-q".into(),
+            "-b".into(),
+            "-".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+        ];
+        args.extend(self.control_option());
+        args.extend(["-P".to_string(), self.session.port.to_string()]);
+        let user = self.session.user.trim();
+        if !user.is_empty() {
+            args.extend(["-o".to_string(), format!("User={user}")]);
+        }
+        let identity = self.session.identity_file.trim();
+        if !identity.is_empty() {
+            args.extend(["-i".to_string(), identity.to_string()]);
+        }
+        let host = self.session.host.trim();
+        // sftp reads "host:path", so an IPv6 address needs brackets.
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        args.extend(["--".to_string(), host]);
+        args
+    }
+
     /// ssh only publishes the socket after authentication has succeeded.
     pub fn is_logged_in(&self) -> bool {
         self.control_path.exists()
@@ -198,6 +232,34 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(find(target.main_args()), find(target.btop_args()));
+    }
+
+    #[test]
+    fn sftp_rides_on_the_same_socket_without_prompting() {
+        let target = target();
+        let args = target.sftp_args();
+        let control = |args: Vec<String>| {
+            args.into_iter()
+                .find(|a| a.starts_with("ControlPath="))
+                .unwrap()
+        };
+        assert_eq!(control(target.sftp_args()), control(target.main_args()));
+        assert!(args.contains(&"BatchMode=yes".to_string()));
+        assert!(args.contains(&"User=root".to_string()));
+        assert_eq!(
+            args[args.iter().position(|a| a == "-P").unwrap() + 1],
+            "2222"
+        );
+        assert_eq!(args.last().unwrap(), "example.com");
+    }
+
+    #[test]
+    fn sftp_brackets_ipv6_hosts() {
+        let target = SshTarget::new(SshSession {
+            host: "fe80::1".into(),
+            ..Default::default()
+        });
+        assert_eq!(target.sftp_args().last().unwrap(), "[fe80::1]");
     }
 
     #[test]

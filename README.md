@@ -33,6 +33,23 @@ The layout:
 └───────────────────────────┴───────────────────────────┘
 ```
 
+Press **SFTP** in the top bar and the right side shows the selected server's
+files instead. Press **SSH** to go back.
+
+```text
+┌───────────────────────────┬───────────────────────────┐
+│ server-1 │ server-2 │ +   │ SFTP: server-1    Refresh │
+├───────────────────────────┼───────────────────────────┤
+│                           │ ⬆ Up │ / home / me        │
+│ root@server-1:~#          ├───────────────────────────┤
+│                           │  ▆▆     ▆▆     ▯     ▯    │
+│                           │ logs   www   a.txt  b.sh  │
+│                           │                           │
+│                           ├───────────────────────────┤
+│                           │ Saved to ~/Downloads      │
+└───────────────────────────┴───────────────────────────┘
+```
+
 ## Features
 
 - **Saved SSH sessions:** connect in one click. Hosts can also be aliases from
@@ -45,17 +62,32 @@ The layout:
   be saved encrypted in the system keychain and is typed in for you.
 - **Missing btop handled:** if btop isn't on the server, the pane tells you.
   Install it in the main terminal and press **Refresh**.
-- **Tabs** in the main and local panes, with draggable dividers and fullscreen.
+- **SFTP file browser:** see the selected server's folders and files as icons.
+  Double-click a folder to open it, and right-click a file or folder to
+  download it. It uses the same connection as the main terminal, so it never
+  asks for a password either.
+- **Tabs** in the main and local panes. Drag a tab to change the order. The
+  dividers between panes can be dragged too, and the window can go fullscreen.
+- **Picks up where you left off:** the tabs open when you close the app come
+  back next time, in the same order, with local shells in the same folders and
+  SSH sessions connecting again. Turn it off under **Settings**.
+- **Color emoji** in terminals, from Apple Color Emoji on macOS and Noto Color
+  Emoji on Linux.
 - **Terminal support:** 256-color and true color, mouse reporting, scrollback,
   text selection that scrolls when you drag past the edge, clickable links and
   bracketed paste.
 - **Customizable:** color themes (Omega, Solarized Dark, Nord, Gruvbox Dark,
-  Dracula), font and background colors, font file and size, background image.
+  Dracula), font and background colors, font file and size, background image,
+  and the folder downloads go to.
 
 ## Install
 
-Requires the OpenSSH client (`ssh`). btop is optional and only needed on the
-machines you want to monitor.
+Requires the OpenSSH client (`ssh` and `sftp`). btop is optional and only needed
+on the machines you want to monitor.
+
+Color emoji need an emoji font. macOS always has one. On Linux, install Noto
+Color Emoji if emoji look like plain outlines, for example with
+`sudo apt install fonts-noto-color-emoji` on Ubuntu.
 
 Download the package for your system from
 [Releases](https://github.com/dansecan25/TerminalOmega/releases), then run:
@@ -143,6 +175,10 @@ Everything is stored in:
 | Linux | `~/.config/terminal-omega/config.json` |
 | macOS | `~/Library/Application Support/terminal-omega/config.json` |
 
+SFTP downloads go to your Downloads folder. To use another folder, enter it
+under **Settings** → **Download folder**. A download never replaces a file: if
+the name is taken, it's saved as `name (1)`.
+
 SSH keys give you true one-click connections. For servers that need a password,
 enter it in the session's **Password** field:
 
@@ -166,8 +202,9 @@ password. Choose **Always Allow**.
 | Ctrl+Shift+W | Cmd+W | Close tab in the focused pane |
 | Ctrl+Tab | Ctrl+Tab | Next tab |
 | Ctrl+Shift+Tab | Ctrl+Shift+Tab | Previous tab |
-| Ctrl+Shift+1, 2, 3 | Cmd+1, 2, 3 | Focus the main, btop or local pane |
-| Ctrl+Shift+R | Cmd+R | Run btop again |
+| Ctrl+Shift+1, 2, 3 | Cmd+1, 2, 3 | Focus the main, btop (or SFTP) or local pane |
+| Ctrl+Shift+R | Cmd+R | Run btop again, or list the SFTP folder again |
+| Ctrl+Shift+S | Cmd+S | Switch between the SSH and SFTP views |
 | F11 | F11 | Fullscreen |
 | Ctrl+click a link | Cmd+click a link | Open it in the default browser |
 
@@ -179,7 +216,8 @@ terminal scrolls. Only `http` and `https` links are opened.
 
 [egui](https://github.com/emilk/egui) for the interface,
 [alacritty_terminal](https://github.com/alacritty/alacritty) for terminal
-emulation, and your system's OpenSSH client for connections, so your existing
-keys, agent and `known_hosts` keep working. Symbols are drawn with the bundled
+emulation, and your system's OpenSSH client for connections and SFTP, so your
+existing keys, agent and `known_hosts` keep working. Color emoji are read from
+the system's emoji font with [ttf-parser](https://github.com/harfbuzz/ttf-parser). Symbols are drawn with the bundled
 [Noto Sans Symbols](https://fonts.google.com/noto) fonts, under the
 [SIL Open Font License](assets/fonts/OFL.txt).
